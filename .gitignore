@@ -1,0 +1,35 @@
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+dist/
+build/
+*.egg-info/
+
+# CTFd backups are sensitive and should never be committed
+*.sql
+*.sql.gz
+*.dump
+*.bak
+
+# Generated analysis
+analysis/
+demo-analysis/
+ctfd-analysis/
+charts/
+csv/
+report.html
+report.md
+summary.json
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+!examples/synthetic_ctfd.sql
