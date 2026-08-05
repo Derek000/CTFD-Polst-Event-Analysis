@@ -45,12 +45,13 @@ import statistics
 import sys
 from pathlib import Path
 from typing import Any, Iterable
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import matplotlib.pyplot as plt
 import pandas as pd
 
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 
 # Only these tables are parsed. This is deliberate to reduce accidental
 # exposure of secrets contained in a complete CTFd SQL backup.
@@ -273,6 +274,63 @@ def boolish(series: pd.Series) -> pd.Series:
 
 def safe_datetime(series: pd.Series) -> pd.Series:
     return pd.to_datetime(series, errors="coerce", utc=True)
+
+
+def _parse_window_boundary(value: str | None, timezone: str, *, is_end: bool) -> pd.Timestamp | None:
+    """Parse a user-supplied event boundary and return a UTC timestamp.
+
+    A date-only end value includes the whole local calendar day. Exact datetime
+    end values are treated as exclusive boundaries.
+    """
+    if not value:
+        return None
+    try:
+        tz = ZoneInfo(timezone)
+    except ZoneInfoNotFoundError as exc:
+        raise ValueError(f"Unknown IANA timezone: {timezone}") from exc
+    date_only = bool(re.fullmatch(r"\d{4}-\d{2}-\d{2}", value.strip()))
+    stamp = pd.Timestamp(value)
+    if stamp.tzinfo is None:
+        stamp = stamp.tz_localize(tz)
+    else:
+        stamp = stamp.tz_convert(tz)
+    if is_end and date_only:
+        stamp = stamp + pd.Timedelta(days=1)
+    return stamp.tz_convert("UTC")
+
+
+def filter_tables_by_window(tables: dict[str, pd.DataFrame], start: str | None, end: str | None, timezone: str) -> tuple[dict[str, pd.DataFrame], dict[str, Any]]:
+    """Filter dated event telemetry to a competition window.
+
+    Teams, users and challenge definitions are retained for eligibility and joins.
+    Submissions, solves, hint unlocks, awards and ratings are scoped by date.
+    """
+    start_utc = _parse_window_boundary(start, timezone, is_end=False)
+    end_utc = _parse_window_boundary(end, timezone, is_end=True)
+    if start_utc is not None and end_utc is not None and start_utc >= end_utc:
+        raise ValueError("Analysis start must be before analysis end.")
+    filtered = {name: df.copy() for name, df in tables.items()}
+    if start_utc is not None or end_utc is not None:
+        for name in ("submissions", "solves", "unlocks", "awards", "ratings"):
+            df = filtered.get(name)
+            if df is None or df.empty or "date" not in df.columns:
+                continue
+            dates = safe_datetime(df["date"])
+            mask = pd.Series(True, index=df.index)
+            if start_utc is not None:
+                mask &= dates >= start_utc
+            if end_utc is not None:
+                mask &= dates < end_utc
+            filtered[name] = df.loc[mask].copy()
+    tz = ZoneInfo(timezone)
+    return filtered, {
+        "timezone": timezone,
+        "start_utc": start_utc.isoformat() if start_utc is not None else None,
+        "end_utc_exclusive": end_utc.isoformat() if end_utc is not None else None,
+        "start_local": start_utc.tz_convert(tz).isoformat() if start_utc is not None else None,
+        "end_local_exclusive": end_utc.tz_convert(tz).isoformat() if end_utc is not None else None,
+        "filtered": start_utc is not None or end_utc is not None,
+    }
 
 
 def calculate_team_id(subs: pd.DataFrame, users: pd.DataFrame) -> pd.Series:
@@ -579,7 +637,7 @@ def event_activity(tables: dict[str, pd.DataFrame]) -> pd.DataFrame:
     return p.reset_index()
 
 
-def overall_summary(tables: dict[str, pd.DataFrame], chm: pd.DataFrame, tm: pd.DataFrame) -> dict[str, Any]:
+def overall_summary(tables: dict[str, pd.DataFrame], chm: pd.DataFrame, tm: pd.DataFrame, window: dict[str, Any] | None = None) -> dict[str, Any]:
     ch = visible_challenges(tables.get("challenges", pd.DataFrame()))
     teams = legitimate_teams(tables.get("teams", pd.DataFrame()))
     users = legitimate_users(tables.get("users", pd.DataFrame()))
@@ -600,8 +658,18 @@ def overall_summary(tables: dict[str, pd.DataFrame], chm: pd.DataFrame, tm: pd.D
         if "type" in u:
             u = u[u["type"].astype(str).str.lower().eq("hints")]
         hint_unlocks = len(u)
+        # Standard CTFd stores hint cost on the hints table, while an unlock
+        # references the hint through target. Some forks may also carry cost
+        # directly on unlocks, so support both forms.
         if "cost" in u:
             hint_cost = int(pd.to_numeric(u["cost"], errors="coerce").fillna(0).sum())
+        elif not hints.empty and {"id", "cost"}.issubset(hints.columns) and "target" in u.columns:
+            hc = hints[["id", "cost"]].copy()
+            hc["id"] = pd.to_numeric(hc["id"], errors="coerce")
+            uu = u.copy()
+            uu["target"] = pd.to_numeric(uu["target"], errors="coerce")
+            uu = uu.merge(hc, left_on="target", right_on="id", how="left")
+            hint_cost = int(pd.to_numeric(uu["cost"], errors="coerce").fillna(0).sum())
 
     first_date = last_date = None
     if not subs.empty and "date" in subs:
@@ -610,7 +678,7 @@ def overall_summary(tables: dict[str, pd.DataFrame], chm: pd.DataFrame, tm: pd.D
             first_date = dates.min().isoformat()
             last_date = dates.max().isoformat()
 
-    return {
+    summary = {
         "visible_challenges": int(len(ch)),
         "registered_legitimate_teams": int(len(teams)),
         "active_submitting_teams": active_team_count,
@@ -628,6 +696,18 @@ def overall_summary(tables: dict[str, pd.DataFrame], chm: pd.DataFrame, tm: pd.D
         "event_first_submission_utc": first_date,
         "event_last_submission_utc": last_date,
     }
+    window = window or {"timezone": "UTC", "filtered": False}
+    summary["analysis_timezone"] = window.get("timezone", "UTC")
+    summary["analysis_window_filtered"] = bool(window.get("filtered", False))
+    summary["analysis_window_start_local"] = window.get("start_local")
+    summary["analysis_window_end_local_exclusive"] = window.get("end_local_exclusive")
+    try:
+        tz = ZoneInfo(summary["analysis_timezone"])
+    except ZoneInfoNotFoundError:
+        tz = ZoneInfo("UTC")
+    summary["event_first_submission_local"] = pd.Timestamp(first_date).tz_convert(tz).isoformat() if first_date else None
+    summary["event_last_submission_local"] = pd.Timestamp(last_date).tz_convert(tz).isoformat() if last_date else None
+    return summary
 
 
 # ---------------------------------------------------------------------------
@@ -896,6 +976,11 @@ def write_markdown(path: Path, event_name: str, summary: dict[str, Any], finding
         "a participant used AI.\n"
     )
 
+    if summary.get("analysis_window_filtered"):
+        out.append(f"**Analysis window:** {summary.get('analysis_window_start_local')} to {summary.get('analysis_window_end_local_exclusive')} (end exclusive), timezone `{summary.get('analysis_timezone')}`.\n")
+    else:
+        out.append(f"**Analysis window:** all dated telemetry in the backup; display timezone `{summary.get('analysis_timezone', 'UTC')}`.\n")
+
     out.append("## Executive metrics\n")
     metrics = pd.DataFrame([
         ["Visible challenges", summary["visible_challenges"]],
@@ -1056,6 +1141,8 @@ code {{ background:var(--panel); padding:2px 4px; }}
 <h2>WHY — purpose</h2>
 <p>This report uses CTFd telemetry to assess challenge calibration, participant friction, learning outcomes,
 platform behaviour and AI-aware design opportunities. It does not attempt to detect whether an individual used AI.</p>
+<p><strong>Analysis window:</strong> {esc(summary.get("analysis_window_start_local") or "all dated telemetry")}
+{(" to " + esc(summary.get("analysis_window_end_local_exclusive")) + " (end exclusive)") if summary.get("analysis_window_end_local_exclusive") else ""}; timezone <code>{esc(summary.get("analysis_timezone", "UTC"))}</code>.</p>
 
 <div class="cards">{cards_html}</div>
 
@@ -1132,6 +1219,10 @@ def print_summary(summary: dict[str, Any], out_dir: Path):
     print(f"Incorrect          : {summary['incorrect']} ({summary['incorrect_pct']:.1f}%)")
     print(f"Rate-limited       : {summary['ratelimited']} ({summary['ratelimited_pct']:.1f}%)")
     print(f"Active teams       : {summary['active_submitting_teams']}")
+    if summary.get("analysis_window_filtered"):
+        print(f"Timezone           : {summary['analysis_timezone']}")
+        print(f"Window start       : {summary.get('analysis_window_start_local')}")
+        print(f"Window end (excl.) : {summary.get('analysis_window_end_local_exclusive')}")
     print(f"Reports            : {out_dir / 'report.html'}")
     print(f"                     {out_dir / 'report.md'}")
     print("Sensitive submission values, IP addresses and credentials were not exported.")
@@ -1142,6 +1233,9 @@ def main() -> int:
     ap.add_argument("sql_dump", type=Path, help="CTFd MySQL/MariaDB .sql backup")
     ap.add_argument("-o", "--output", type=Path, default=Path("ctfd-analysis"), help="Output directory")
     ap.add_argument("--event-name", default="CTF Event", help="Event name used in report titles")
+    ap.add_argument("--start", help="Competition window start in local time, e.g. 2026-07-27 or 2026-07-27T10:00")
+    ap.add_argument("--end", help="Competition window end. Date-only values include the whole local day; exact datetimes are end-exclusive")
+    ap.add_argument("--timezone", default="UTC", help="IANA timezone for --start/--end and report timestamps, e.g. Australia/Adelaide")
     args = ap.parse_args()
 
     if not args.sql_dump.is_file():
@@ -1158,11 +1252,17 @@ def main() -> int:
         print(f"ERROR: Could not locate required CTFd tables: {', '.join(sorted(missing))}", file=sys.stderr)
         return 3
 
+    try:
+        tables, window = filter_tables_by_window(tables, args.start, args.end, args.timezone)
+    except (ValueError, TypeError) as exc:
+        print(f"ERROR: Invalid analysis window: {exc}", file=sys.stderr)
+        return 4
+
     chm = challenge_metrics(tables)
     catm = category_metrics(chm)
     tm = team_metrics(tables)
     activity = event_activity(tables)
-    summary = overall_summary(tables, chm, tm)
+    summary = overall_summary(tables, chm, tm, window)
     findings = make_findings(summary, chm, catm)
     charts = make_charts(summary, chm, catm, tm, activity, chart_dir)
 

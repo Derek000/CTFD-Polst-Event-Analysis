@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ctfd-insight"
-version = "1.0.0"
+version = "1.1.0"
 description = "Privacy-conscious offline analytics and lessons-learnt reporting for CTFd SQL backups"
 readme = "README.md"
 requires-python = ">=3.10"

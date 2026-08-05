@@ -49,4 +49,4 @@ Do **not** add a real CTFd backup to the repository. The `.gitignore` blocks `*.
 
 ## First release
 
-After the first push, create GitHub Release `v1.0.0` using the notes in `CHANGELOG.md`.
+After the first push, create GitHub Release `v1.1.0` using the notes in `CHANGELOG.md`.

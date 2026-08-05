@@ -1,5 +1,22 @@
 # Changelog
 
+## 1.1.0 — 2026-08-05
+
+### Added
+
+- Explicit `--start`, `--end` and `--timezone` competition-window controls.
+- Inclusive date-only end handling for full final event days.
+- Analysis window and local first/last submission timestamps in JSON reports.
+- Analysis-window disclosure in HTML and Markdown reports.
+- Regression tests for event-window filtering.
+- Schema-aware hint-cost calculation using `unlocks.target -> hints.id`.
+
+### Clarified
+
+- Static challenge, team and user records are not discarded by the telemetry window.
+- Challenge publication time cannot always be inferred from a CTFd SQL backup.
+
+
 ## 1.0.0 — 2026-08-05
 
 Initial public release.

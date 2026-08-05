@@ -103,6 +103,26 @@ python -m ctfd_insight /path/to/ctfd-backup.sql \
 
 No MySQL or MariaDB instance is required. The SQL dump is parsed directly.
 
+
+## Competition window and timezone
+
+For reused CTFd instances or backups that contain data outside the official competition, explicitly scope the analysis:
+
+```bash
+ctfd-insight /path/to/ctfd-backup.sql \
+  -o analysis \
+  --event-name "Example CTF 2027" \
+  --start 2027-07-26 \
+  --end 2027-07-27 \
+  --timezone Australia/Adelaide
+```
+
+`--start` is inclusive. If `--end` is a date only, the whole local calendar day is included. If `--end` includes a time, it is treated as an exclusive boundary.
+
+The time filter applies to dated event telemetry such as submissions, solves, hint unlocks, awards and ratings. Team/user records are retained because pre-registration is legitimate, and challenge definitions are retained because CTFd backups do not always contain a reliable challenge publication timestamp.
+
+The generated HTML, Markdown and JSON outputs record the analysis timezone and selected window.
+
 ## Try the synthetic example
 
 The repository includes a deliberately fictional SQL fixture under `examples/`.
